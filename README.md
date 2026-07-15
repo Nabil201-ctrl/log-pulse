@@ -1,127 +1,122 @@
 # log-pulse
 
-**Starter project — cybersecurity / threat detection**
+I got tired of grepping `auth.log` by hand every time a box looked noisy. This is a tiny pipeline that pulls failed SSH attempts out of a log dump and tells me which IPs are actually spraying credentials vs someone who fat-fingered a password twice.
 
-Lightweight auth-log spike detector. Bash collects failed-login lines; Python parses them and flags noisy IPs (credential spray, bot brute force).
-
-| | |
-|---|---|
-| **Repo name** | `log-pulse` |
-| **One-liner** | Detect SSH brute-force / credential-spray spikes from auth logs |
-| **Languages** | Python + Bash |
-| **Keywords** | `cybersecurity`, `threat-detection`, `log-analysis`, `brute-force`, `ssh`, `siem-lite` |
-| **Level** | Beginner-friendly (start here) |
+**Stack:** Bash for collection, Python for parsing and scoring.
 
 ---
 
-## Why this exists
+## What it does
 
-Real security work often starts with logs, not dashboards. This project shows you can:
+1. Shell script grabs lines that look like auth events (or keeps the sample file if you don't have root on the box).
+2. Python turns each line into a structured event: time, host, user, IP, fail/ok.
+3. Failures get grouped by source IP.
+4. If an IP crosses a threshold, it becomes an alert with a severity.
 
-- pull signal out of noisy syslog-style text
-- write a small dual-language pipeline (shell gather → python decide)
-- keep rules **explainable** (no black-box model for a starter)
-
----
-
-## Logic (how it thinks)
-
-1. **Collect** auth-ish lines (`Failed password`, `Invalid user`, `Accepted password`).
-2. **Parse** each line into `{ip, user, kind, timestamp}`.
-3. **Group** failures by source IP.
-4. **Score** severity from fail count + how many usernames were tried.
-5. **Alert** only when it crosses a threshold (default: 3 fails).
-
-Idea behind severity: one wrong password might be a human. Six different usernames in a minute is almost never a human.
+That's it. No agents, no fancy models — just counts and a few thresholds I can defend.
 
 ---
 
-## Flowchart
+## How the scoring works
 
-```text
-┌─────────────────┐
-│  auth.log /     │
-│  sample dump    │
-└────────┬────────┘
-         │
-         v
-┌─────────────────┐
-│ collect_auth.sh │  (Bash) filter + tail
-└────────┬────────┘
-         │
-         v
-┌─────────────────┐
-│ parser.py       │  regex → AuthEvent
-└────────┬────────┘
-         │
-         v
-┌─────────────────┐
-│ detector.py     │  group by IP → severity
-└────────┬────────┘
-         │
-         v
-┌─────────────────┐
-│ alerts (CLI/JSON)│
-└─────────────────┘
+I kept this boring on purpose.
+
+| Signal | Why I care |
+|--------|------------|
+| Fail count for one IP | Brute force / bot |
+| Distinct usernames tried | Credential spray (admin, root, ubuntu, oracle…) |
+| Mix of both | Usually worse than a single repeated user |
+
+Defaults:
+
+- under 3 fails → ignore
+- 3–7-ish with few users → low/medium
+- lots of fails **or** many different usernames → high
+
+One wrong password is human. Six usernames from the same IP is not.
+
+---
+
+## Flow
+
+```mermaid
+flowchart TD
+    A[auth.log or sample dump] --> B[collect_auth.sh]
+    B --> C{Readable system log?}
+    C -->|yes| D[grep fail/accept lines]
+    C -->|no| E[keep sample_data]
+    D --> F[auth_events.log]
+    E --> F
+    F --> G[parser.py]
+    G --> H[AuthEvent list]
+    H --> I[detector.py]
+    I --> J{fails per IP >= min?}
+    J -->|no| K[quiet]
+    J -->|yes| L[severity + reason]
+    L --> M[CLI text or JSON]
 ```
 
 ---
 
-## Project layout
+## Repo layout
 
-```text
+```
 log-pulse/
-├── scripts/collect_auth.sh   # gather step
-├── src/
-│   ├── parser.py             # log → events
-│   ├── detector.py           # spike logic
-│   └── main.py               # CLI
-├── sample_data/auth_events.log
-├── tests/test_detector.py
-└── README.md
+  scripts/collect_auth.sh
+  src/
+    parser.py
+    detector.py
+    main.py
+  sample_data/auth_events.log
+  tests/
 ```
 
 ---
 
-## Build & run (step by step)
+## How I built it (rough order)
 
-### 1. Clone / enter
+1. Wrote a few regexes against real-looking sshd lines until parse didn't break.
+2. Dumped events into a list and counted fails by IP in a notebook-style script, then moved that into `detector.py`.
+3. Added severity after I saw that “5 fails on one user” and “5 fails across 7 users” are not the same story.
+4. Wrapped it in a CLI with `--json` so I can pipe it later if I want.
+5. Bash collector last — once the Python side worked on a static file.
+
+---
+
+## Run it
 
 ```bash
-cd Documents/Github/log-pulse
-```
+git clone https://github.com/Nabil201-ctrl/log-pulse.git
+cd log-pulse
 
-### 2. (Optional) collect live logs
-
-Needs read access to `/var/log/auth.log` or `/var/log/secure`. Otherwise sample data is fine.
-
-```bash
+# optional: try live logs (needs read on /var/log/auth.log or secure)
 chmod +x scripts/collect_auth.sh
 ./scripts/collect_auth.sh sample_data
-```
 
-### 3. Run the detector
-
-```bash
 python3 src/main.py
-# or
 python3 src/main.py -i sample_data/auth_events.log --json
 ```
 
-### 4. Tests
+Quick sanity check:
 
 ```bash
-python3 -m pytest tests/ -q
-# or without pytest:
-python3 -c "import tests.test_detector as t; t.test_parse_fail(); t.test_spike_flags_noisy_ip(); print('ok')"
+python3 -c "
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path('src').resolve()))
+sys.path.insert(0, str(Path('tests').resolve()))
+from test_detector import test_parse_fail, test_spike_flags_noisy_ip
+test_parse_fail(); test_spike_flags_noisy_ip()
+print('ok')
+"
 ```
 
 ---
 
-## Sample output
+## Example output
 
-```text
-parsed 23 auth events from sample_data/auth_events.log
+```
+parsed 22 auth events from sample_data/auth_events.log
 
 2 alert(s):
 
@@ -132,20 +127,10 @@ parsed 23 auth events from sample_data/auth_events.log
 
 ---
 
-## Skills this shows on a resume
+## Stuff I might add later
 
-- Log parsing & threat heuristics
-- Bash + Python glue
-- Severity scoring you can defend in an interview
-- Clean CLI with human + JSON output
+- Sliding time windows instead of whole-file counts
+- GeoIP on the source
+- Webhook / write hits to sqlite
 
-## What to say in interviews
-
-> “I built a small pipeline that turns auth logs into explainable alerts. Shell does collection, Python does grouping and thresholds. I kept it rule-based so a SOC analyst can trust the reason field.”
-
-## Next steps if you extend it
-
-- Sliding time windows (not just whole-file counts)
-- GeoIP on source IPs
-- Write alerts to SQLite or a webhook
-- Hook into `threat-radar` IOCs
+If you're just learning log analysis, start here before the bigger tools.
